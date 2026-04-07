@@ -22,11 +22,13 @@ App → Socket → VPN Interface (tun0) → VPN Server → Internet
 Your IP appears as: VPN Server IP
 ```
 
-### SO_BINDTODEVICE Bypass
+### SO_BINDTODEVICE Bypass (Only if VPN allows it!)
 ```
 App → Socket (bound to wlan0) → WiFi Interface → Internet (bypassing VPN)
 Your IP appears as: Your Real ISP IP
 ```
+
+**IMPORTANT:** This bypass **only works** if the VPN service is configured with `allowBypass()`. See [VPN Bypass Requirements](#vpn-bypass-requirements) below.
 
 ## Technical Details
 
@@ -45,6 +47,57 @@ setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, "wlan0", 5);
 - Ignores VPN routing
 - Fails if interface is down (no fallback)
 - Requires `CAP_NET_RAW` capability or appropriate permissions
+
+### VPN Bypass Requirements
+
+**Critical Security Detail:** `SO_BINDTODEVICE` binding **will succeed**, but the traffic will **NOT bypass the VPN** unless the VPN service explicitly allows it.
+
+#### How Android VPN Bypass Works
+
+When a VPN app creates its VPN service, it can use [`VpnService.Builder.allowBypass()`](https://developer.android.com/reference/android/net/VpnService.Builder#allowBypass()):
+
+```java
+// VPN service configuration
+new VpnService.Builder()
+    .addAddress("10.0.0.1", 24)
+    .addRoute("0.0.0.0", 0)
+    .allowBypass()  // ⚠️ This allows SO_BINDTODEVICE to bypass the VPN
+    .establish();
+```
+
+#### Two Scenarios
+
+**Scenario 1: VPN with `allowBypass()` = true** ✅
+```
+1. App calls SO_BINDTODEVICE on wlan0 → Succeeds
+2. App sends traffic → Goes through wlan0, bypassing VPN
+3. Result: Real IP exposed (bypass successful)
+```
+
+**Scenario 2: VPN with `allowBypass()` = false** (default) ❌
+```
+1. App calls SO_BINDTODEVICE on wlan0 → Succeeds
+2. App sends traffic → VPN intercepts, routes through tun0
+3. Result: VPN IP shown (bypass blocked)
+```
+
+#### Key Takeaways
+
+1. **Binding always works** - `SO_BINDTODEVICE` will succeed regardless of VPN configuration
+2. **Traffic routing depends on VPN** - Only VPNs with `allowBypass()=true` will let traffic through
+3. **Most VPNs are secure** - By default, `allowBypass()` is **false**, so most VPNs block this bypass
+4. **This is a feature, not a bug** - Some apps (banking, emergency services) need to bypass VPN, so Android provides this mechanism intentionally
+
+#### Testing Different VPNs
+
+**Note:** Split tunneling is different from `allowBypass()`. Split tunneling is where the VPN selectively routes certain traffic. `allowBypass()` allows apps to completely bypass the VPN.
+
+| VPN Provider | allowBypass() | Bypass Works? |
+|--------------|---------------|---------------|
+| Most commercial VPNs | false (default) | ❌ No |
+| Some custom VPN apps | true | ✅ Yes |
+| Development/Testing VPNs | true (sometimes) | ✅ Yes |
+| Corporate/Enterprise VPNs | Varies | Depends on policy |
 
 ### Architecture
 
@@ -145,10 +198,13 @@ adb logcat -s SO_BINDTODEVICE > bindtodevice.log
 
 ### Expected Results
 
-| VPN State | Normal App | This App with SO_BINDTODEVICE |
-|-----------|-----------|-------------------------------|
-| VPN OFF   | Real ISP IP | Real ISP IP |
-| VPN ON    | VPN Server IP | **Real ISP IP** (bypassed!) |
+**Note:** Bypass only works if VPN has `allowBypass()=true`
+
+| VPN State | VPN Config | Normal App | This App with SO_BINDTODEVICE |
+|-----------|------------|-----------|-------------------------------|
+| VPN OFF   | N/A | Real ISP IP | Real ISP IP |
+| VPN ON    | allowBypass()=false (default) | VPN Server IP | VPN Server IP (bypass blocked) ❌ |
+| VPN ON    | allowBypass()=true | VPN Server IP | **Real ISP IP (bypass successful)** ✅ |
 
 ## Log Output Example
 
@@ -192,22 +248,26 @@ app/
 
 ## Security Implications
 
-This PoC demonstrates a potential security concern:
+This PoC demonstrates how `SO_BINDTODEVICE` interacts with VPN services:
 
 ### For Users
-- Apps using `SO_BINDTODEVICE` can leak your real IP even when using a VPN
-- Your location and identity may be exposed
-- VPN kill-switch features may not prevent this
+- **Good News:** Most commercial VPNs are secure - they do NOT use `allowBypass()`, so this bypass won't work
+- **Risk:** If your VPN has `allowBypass()=true`, apps using `SO_BINDTODEVICE` can leak your real IP
+- **Note:** Split tunneling (where VPN selectively routes traffic) is different from `allowBypass()` - split tunneling alone doesn't enable this bypass
+- **Recommendation:** Most consumer VPNs don't use `allowBypass()`, so you're likely already protected
 
 ### For VPN Providers
-- Android VPN Service API cannot prevent `SO_BINDTODEVICE` usage
-- Apps with network permissions can potentially bypass VPN routing
-- Consider documenting this limitation
+- **Default is secure:** `allowBypass()` defaults to `false`, blocking this bypass technique
+- **Only enable `allowBypass()` if necessary** - for scenarios where specific apps legitimately need to bypass the VPN (e.g., local network access, emergency services)
+- **Note:** Split tunneling can be implemented without `allowBypass()` using selective routing rules
+- **Document clearly:** If your VPN uses `allowBypass()`, inform users that apps may bypass the VPN using techniques like `SO_BINDTODEVICE`
+- **Consider per-app controls:** Allow users to control which apps can bypass the VPN
 
 ### For Developers
 - This technique requires `INTERNET` permission (granted to most apps)
+- **Works differently based on VPN configuration** - binding succeeds, but traffic routing depends on VPN's `allowBypass()` setting
 - On some Android versions, may require root or `CAP_NET_RAW`
-- Ethical considerations apply - use responsibly
+- Ethical considerations apply - use responsibly and for legitimate purposes only (e.g., local network access, emergency services)
 
 ## Limitations
 
@@ -218,11 +278,17 @@ This PoC demonstrates a potential security concern:
 
 ## Potential Mitigations
 
-For VPN apps to prevent this:
-1. **Firewall Rules**: Block traffic on physical interfaces when VPN is active
-2. **NetFilter/iptables**: Implement kernel-level packet filtering
-3. **SELinux Policies**: Restrict `SO_BINDTODEVICE` usage (requires system-level changes)
-4. **Network Namespaces**: Isolate app networking (requires root)
+For VPN apps to prevent this bypass:
+
+### Primary Defense (Most Effective)
+1. **Don't use `allowBypass()`** - The default behavior (`allowBypass()=false`) blocks this bypass completely. Only enable `allowBypass()` if absolutely necessary for your VPN's functionality.
+
+### Additional Defenses (For VPNs that need `allowBypass()`)
+2. **Firewall Rules**: Block traffic on physical interfaces when VPN is active
+3. **NetFilter/iptables**: Implement kernel-level packet filtering
+4. **SELinux Policies**: Restrict `SO_BINDTODEVICE` usage (requires system-level changes)
+5. **Network Namespaces**: Isolate app networking (requires root)
+6. **Per-App Controls**: Allow users to specify which apps can bypass the VPN
 
 ## Contributing
 
@@ -246,6 +312,7 @@ This application is a proof-of-concept demonstrating a network behavior. Users s
 
 - [Linux Socket Programming - SO_BINDTODEVICE](https://man7.org/linux/man-pages/man7/socket.7.html)
 - [Android VPN Service API](https://developer.android.com/reference/android/net/VpnService)
+- [VpnService.Builder.allowBypass() Documentation](https://developer.android.com/reference/android/net/VpnService.Builder#allowBypass())
 - [Android Network Security](https://developer.android.com/training/articles/security-tips#Networking)
 
 ## Author
